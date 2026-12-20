@@ -1,0 +1,46 @@
+# Builds this fork's macOS app (Zed Dev, Apple Silicon) on GitHub's free runners.
+# Zed's own release workflow only runs in zed-industries/zed, on Zed's runners and with its
+# Apple signing secrets, so without those secrets script/bundle-mac signs the app ad hoc.
+name: build_macos
+
+on:
+  push:
+    branches:
+      - optimization/panel
+  # GitHub only offers manual runs for workflows on the repository's default branch.
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle_mac_aarch64:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: 0
+      # The free runner has 7 GB of RAM and guarantees 14 GB of disk. If the build runs out
+      # of disk, drop debug info; if linking runs out of memory or time, turn off LTO.
+      # CARGO_PROFILE_RELEASE_DEBUG: 0
+      # CARGO_PROFILE_RELEASE_LTO: "off"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Print toolchain and free disk
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Bundle
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - name: Print free disk
+        if: always()
+        run: df -h .
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Zed-Dev-aarch64.dmg
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
