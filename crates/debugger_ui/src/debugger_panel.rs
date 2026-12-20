@@ -1561,6 +1561,10 @@ impl Panel for DebugPanel {
         Box::new(ToggleFocus)
     }
 
+    fn tab_label(&self, _window: &Window, _cx: &App) -> Option<SharedString> {
+        Some("Debugger".into())
+    }
+
     fn pane(&self) -> Option<Entity<Pane>> {
         None
     }

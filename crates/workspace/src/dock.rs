@@ -6,18 +6,19 @@ use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use client::proto;
 use db::kvp::KeyValueStore;
+use project::Project;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, AnyElement, AnyView, App, Axis, Bounds, Context, DragMoveEvent, Entity,
+    EntityId, EventEmitter, FocusHandle, Focusable, IntoElement, KeyContext, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement, Render, SharedString, StyleRefinement, Styled,
+    Subscription, WeakEntity, Window, deferred, div, px, relative,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
+    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tab, Tooltip, prelude::*,
     right_click_menu,
 };
 use util::ResultExt as _;
@@ -74,6 +75,16 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
         None
     }
+    /// Stacked panels that share a left or right dock are shown together, one above the
+    /// other, whenever any of them is the dock's active panel. The dock then takes its size
+    /// from the topmost stacked panel, so moving between them doesn't resize the dock.
+    fn is_stacked(&self) -> bool {
+        false
+    }
+    /// The label of this panel's tab in the bottom dock's tab bar.
+    fn tab_label(&self, window: &Window, cx: &App) -> Option<SharedString> {
+        self.icon_tooltip(window, cx).map(SharedString::new_static)
+    }
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
     }
@@ -123,6 +134,8 @@ pub trait PanelHandle: Send + Sync {
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
+    fn is_stacked(&self, cx: &App) -> bool;
+    fn tab_label(&self, window: &Window, cx: &App) -> Option<SharedString>;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     /// See `Panel::activation_focus_handle`.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -239,6 +252,14 @@ where
         self.read(cx).icon_label(window, cx)
     }
 
+    fn is_stacked(&self, cx: &App) -> bool {
+        self.read(cx).is_stacked()
+    }
+
+    fn tab_label(&self, window: &Window, cx: &App) -> Option<SharedString> {
+        self.read(cx).tab_label(window, cx)
+    }
+
     fn to_any(&self) -> AnyView {
         self.clone().into()
     }
@@ -267,6 +288,75 @@ where
 impl From<&dyn PanelHandle> for AnyView {
     fn from(val: &dyn PanelHandle) -> Self {
         val.to_any()
+    }
+}
+
+/// Creates a pane for a panel to show items in. It can't be split or dropped onto, and it has
+/// no tab bar or navigation buttons.
+pub fn new_panel_pane(
+    workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Pane> {
+    cx.new(|cx| {
+        let mut pane = Pane::new(
+            workspace,
+            project,
+            Default::default(),
+            Some(Arc::new(|_, _, _| false)),
+            Box::new(gpui::NoAction),
+            false,
+            window,
+            cx,
+        );
+        pane.set_can_split(None);
+        pane.display_nav_history_buttons(None);
+        pane.set_should_display_tab_bar(|_, _| false);
+        pane.set_zoom_out_on_close(false);
+        pane
+    })
+}
+
+/// Handles the events of a pane created with [`new_panel_pane`]. The workspace only does this for
+/// its center panes, so the panel owning the pane has to.
+pub fn handle_panel_pane_event<T: Panel>(
+    workspace: &WeakEntity<Workspace>,
+    pane: &Entity<Pane>,
+    event: &crate::pane::Event,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    match event {
+        crate::pane::Event::AddItem { item } => {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    item.added_to_pane(workspace, pane.clone(), window, cx);
+                    cx.emit(Event::ItemAdded {
+                        item: item.boxed_clone(),
+                    });
+                });
+            }
+        }
+        crate::pane::Event::RemovedItem { item } => {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |_, cx| {
+                    cx.emit(Event::ItemRemoved {
+                        item_id: item.item_id(),
+                    });
+                });
+            }
+        }
+        crate::pane::Event::Remove { .. } => cx.emit(PanelEvent::Close),
+        crate::pane::Event::ZoomIn => {
+            pane.update(cx, |pane, cx| pane.set_zoomed(true, cx));
+            cx.emit(PanelEvent::ZoomIn);
+        }
+        crate::pane::Event::ZoomOut => {
+            pane.update(cx, |pane, cx| pane.set_zoomed(false, cx));
+            cx.emit(PanelEvent::ZoomOut);
+        }
+        _ => {}
     }
 }
 
@@ -375,7 +465,23 @@ pub struct PanelSizeState {
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
+    /// This panel's share of the dock's height while it is shown in a stack.
+    stack_flex: f32,
     _subscriptions: [Subscription; 4],
+}
+
+const MIN_STACKED_PANEL_HEIGHT: Pixels = px(80.);
+
+#[derive(Clone)]
+struct DraggedStackDivider {
+    /// Position, within the shown stack, of the panel just above the divider.
+    upper_panel: usize,
+}
+
+impl Render for DraggedStackDivider {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 pub struct PanelButtons {
@@ -556,13 +662,72 @@ impl Dock {
             .and_then(|index| self.panel_entries.get(index))
     }
 
-    fn active_panel_entry_mut(&mut self) -> Option<&mut PanelEntry> {
-        self.active_panel_index
-            .and_then(|index| self.panel_entries.get_mut(index))
-    }
-
     pub fn active_panel_index(&self) -> Option<usize> {
         self.active_panel_index
+    }
+
+    fn is_stacked_entry(&self, entry: &PanelEntry, cx: &App) -> bool {
+        self.position.axis() == Axis::Horizontal
+            && entry.panel.is_stacked(cx)
+            && entry.panel.enabled(cx)
+    }
+
+    /// Indices of the active panel and of every panel stacked with it, top to bottom.
+    fn active_group_indices(&self, cx: &App) -> Vec<usize> {
+        let Some(active_index) = self.active_panel_index else {
+            return Vec::new();
+        };
+        match self.panel_entries.get(active_index) {
+            Some(active_entry) if self.is_stacked_entry(active_entry, cx) => self
+                .panel_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| self.is_stacked_entry(entry, cx))
+                .map(|(index, _)| index)
+                .collect(),
+            Some(_) => vec![active_index],
+            None => Vec::new(),
+        }
+    }
+
+    fn active_group_panels(&self, cx: &App) -> Vec<Arc<dyn PanelHandle>> {
+        self.active_group_indices(cx)
+            .into_iter()
+            .filter_map(|index| self.panel_entries.get(index))
+            .map(|entry| entry.panel.clone())
+            .collect()
+    }
+
+    /// Whether the panel is rendered in this dock: it is the visible panel, or stacked with it.
+    pub fn is_panel_shown(&self, panel_id: EntityId, cx: &App) -> bool {
+        self.is_open
+            && self
+                .active_group_panels(cx)
+                .iter()
+                .any(|panel| panel.panel_id() == panel_id)
+    }
+
+    fn sizing_entry_index(&self, cx: &App) -> Option<usize> {
+        let active_group = self.active_group_indices(cx);
+        if self.position == DockPosition::Bottom && !active_group.is_empty() {
+            // The bottom dock's panels are tabs of one area, so switching tabs keeps its height.
+            if let Some(first_enabled) = self
+                .panel_entries
+                .iter()
+                .position(|entry| entry.panel.enabled(cx))
+            {
+                return Some(first_enabled);
+            }
+        }
+        active_group.first().copied()
+    }
+
+    /// The panel whose size the dock takes: the active panel, or the topmost panel of the
+    /// stack the active panel belongs to. Every panel of the bottom dock takes the size of its
+    /// first panel.
+    pub fn sizing_panel(&self, cx: &App) -> Option<&Arc<dyn PanelHandle>> {
+        let index = self.sizing_entry_index(cx)?;
+        self.panel_entries.get(index).map(|entry| &entry.panel)
     }
 
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -575,8 +740,8 @@ impl Dock {
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.is_open = open;
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(open, window, cx);
+            for panel in self.active_group_panels(cx) {
+                panel.set_active(open, window, cx);
             }
 
             cx.notify();
@@ -800,9 +965,15 @@ impl Dock {
             PanelEntry {
                 panel: Arc::new(panel.clone()),
                 size_state,
+                stack_flex: 1.,
                 _subscriptions: subscriptions,
             },
         );
+
+        if self.active_panel_index != Some(index) && self.active_group_indices(cx).contains(&index)
+        {
+            PanelHandle::set_active(&panel, true, window, cx);
+        }
 
         self.replay_pending_serialized_state(window, cx);
 
@@ -933,13 +1104,27 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         if Some(panel_ix) != self.active_panel_index {
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(false, window, cx);
-            }
-
+            let previous_group = self.active_group_panels(cx);
             self.active_panel_index = Some(panel_ix);
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(true, window, cx);
+            let next_group = self.active_group_panels(cx);
+
+            // Moving between panels of the same stack keeps both shown, so neither changes
+            // its active state.
+            for panel in &previous_group {
+                if !next_group
+                    .iter()
+                    .any(|next| next.panel_id() == panel.panel_id())
+                {
+                    panel.set_active(false, window, cx);
+                }
+            }
+            for panel in &next_group {
+                if !previous_group
+                    .iter()
+                    .any(|previous| previous.panel_id() == panel.panel_id())
+                {
+                    panel.set_active(true, window, cx);
+                }
             }
 
             cx.notify();
@@ -981,9 +1166,11 @@ impl Dock {
             .unwrap_or_else(|| self.focus_handle.clone())
     }
 
-    pub fn active_panel_size(&self) -> Option<PanelSizeState> {
+    pub fn active_panel_size(&self, cx: &App) -> Option<PanelSizeState> {
         if self.is_open {
-            self.active_panel_entry().map(|entry| entry.size_state)
+            self.sizing_entry_index(cx)
+                .and_then(|index| self.panel_entries.get(index))
+                .map(|entry| entry.size_state)
         } else {
             None
         }
@@ -1015,7 +1202,10 @@ impl Dock {
 
     pub fn stored_active_panel_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
         if self.is_open {
-            self.active_panel_entry().map(|entry| {
+            let entry = self
+                .sizing_entry_index(cx)
+                .and_then(|index| self.panel_entries.get(index));
+            entry.map(|entry| {
                 entry
                     .size_state
                     .size
@@ -1091,7 +1281,8 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         let position = self.position;
-        if let Some(entry) = self.active_panel_entry_mut() {
+        let sizing_index = self.sizing_entry_index(cx);
+        if let Some(entry) = sizing_index.and_then(|index| self.panel_entries.get_mut(index)) {
             let (panel_key, size_state) =
                 resize_panel_entry(position, entry, size, flex, window, cx);
 
@@ -1139,7 +1330,10 @@ impl Dock {
     }
 
     fn reset_all_panel_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active_entry) = self.active_panel_entry() else {
+        let Some(active_entry) = self
+            .sizing_entry_index(cx)
+            .and_then(|index| self.panel_entries.get(index))
+        else {
             return;
         };
         let size =
@@ -1161,7 +1355,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_panel_index) = self.active_panel_index else {
+        let Some(active_panel_index) = self.sizing_entry_index(cx) else {
             return;
         };
 
@@ -1199,6 +1393,204 @@ impl Dock {
         });
 
         cx.notify();
+    }
+
+    fn resize_stacked_panels(
+        &mut self,
+        upper_panel: usize,
+        pointer_y: Pixels,
+        stack_bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let group = self.active_group_indices(cx);
+        let (Some(&upper_index), Some(&lower_index)) =
+            (group.get(upper_panel), group.get(upper_panel + 1))
+        else {
+            return;
+        };
+        let stack_height = stack_bounds.size.height;
+        if stack_height <= Pixels::ZERO {
+            return;
+        }
+
+        let flex_of = |index: usize| {
+            self.panel_entries
+                .get(index)
+                .map_or(0., |entry| entry.stack_flex)
+        };
+        let total_flex: f32 = group.iter().map(|&index| flex_of(index)).sum();
+        let flex_above: f32 = group
+            .iter()
+            .take(upper_panel)
+            .map(|&index| flex_of(index))
+            .sum();
+        let pair_flex = flex_of(upper_index) + flex_of(lower_index);
+        let flex_per_pixel = total_flex / stack_height.as_f32();
+        let min_flex = (MIN_STACKED_PANEL_HEIGHT.as_f32() * flex_per_pixel).min(pair_flex / 2.);
+        let pointer_flex = (pointer_y - stack_bounds.top()).as_f32() * flex_per_pixel;
+        let upper_flex = (pointer_flex - flex_above).clamp(min_flex, pair_flex - min_flex);
+
+        if let Some(entry) = self.panel_entries.get_mut(upper_index) {
+            entry.stack_flex = upper_flex;
+        }
+        if let Some(entry) = self.panel_entries.get_mut(lower_index) {
+            entry.stack_flex = pair_flex - upper_flex;
+        }
+        cx.notify();
+    }
+
+    fn reset_stacked_panel_sizes(&mut self, cx: &mut Context<Self>) {
+        for entry in &mut self.panel_entries {
+            entry.stack_flex = 1.;
+        }
+        cx.notify();
+    }
+
+    fn render_stacked_panels(&self, group: &[usize], cx: &Context<Self>) -> AnyElement {
+        let border_color = cx.theme().colors().border;
+        v_flex()
+            .id("dock-stacked-panels")
+            .size_full()
+            .on_drag_move(cx.listener(
+                |dock, event: &DragMoveEvent<DraggedStackDivider>, _window, cx| {
+                    let upper_panel = event.drag(cx).upper_panel;
+                    dock.resize_stacked_panels(
+                        upper_panel,
+                        event.event.position.y,
+                        event.bounds,
+                        cx,
+                    );
+                },
+            ))
+            .children(
+                group
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position_in_stack, &index)| {
+                        let entry = self.panel_entries.get(index)?;
+                        let divider = (position_in_stack > 0).then(|| {
+                            deferred(
+                                div()
+                                    .id(("stacked-panel-divider", position_in_stack))
+                                    .absolute()
+                                    .top(-RESIZE_HANDLE_SIZE / 2.)
+                                    .left(px(0.))
+                                    .w_full()
+                                    .h(RESIZE_HANDLE_SIZE)
+                                    .cursor_row_resize()
+                                    .on_drag(
+                                        DraggedStackDivider {
+                                            upper_panel: position_in_stack - 1,
+                                        },
+                                        |divider, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.new(|_| divider.clone())
+                                        },
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|dock, event: &MouseUpEvent, _, cx| {
+                                            if event.click_count == 2 {
+                                                dock.reset_stacked_panel_sizes(cx);
+                                                cx.stop_propagation();
+                                            }
+                                        }),
+                                    )
+                                    .occlude(),
+                            )
+                        });
+                        Some(
+                            div()
+                                .relative()
+                                .w_full()
+                                .flex_basis(relative(0.))
+                                .flex_grow(entry.stack_flex)
+                                .flex_shrink(1.)
+                                .min_h(MIN_STACKED_PANEL_HEIGHT)
+                                .overflow_hidden()
+                                .when(position_in_stack > 0, |this| {
+                                    this.border_t_1().border_color(border_color)
+                                })
+                                .child(
+                                    entry
+                                        .panel
+                                        .to_any()
+                                        .cached(StyleRefinement::default().v_flex().size_full()),
+                                )
+                                .children(divider),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_tab_bar(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.position != DockPosition::Bottom {
+            return None;
+        }
+
+        let tabs = self
+            .panel_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.panel.enabled(cx))
+            .filter_map(|(index, entry)| {
+                let label = entry.panel.tab_label(window, cx)?;
+                let panel = entry.panel.clone();
+                Some(
+                    Button::new(entry.panel.persistent_name(), label)
+                        .label_size(LabelSize::Small)
+                        .toggle_state(Some(index) == self.active_panel_index)
+                        .on_click(cx.listener(move |dock, _, window, cx| {
+                            dock.activate_panel_from_tab(panel.as_ref(), window, cx);
+                        })),
+                )
+            })
+            .collect::<Vec<_>>();
+        if tabs.is_empty() {
+            return None;
+        }
+
+        Some(
+            h_flex()
+                .id("dock-tab-bar")
+                .flex_none()
+                .w_full()
+                .h(Tab::container_height(cx))
+                .px_1()
+                .gap_1()
+                .bg(cx.theme().colors().tab_bar_background)
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .children(tabs)
+                .into_any_element(),
+        )
+    }
+
+    fn activate_panel_from_tab(
+        &mut self,
+        panel: &dyn PanelHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_id() == panel.panel_id())
+        else {
+            return;
+        };
+        self.activate_panel(index, window, cx);
+        self.set_open(true, window, cx);
+        window.focus(&panel.activation_focus_handle(cx), cx);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.serialize_workspace(window, cx);
+            })
+            .ok();
     }
 
     pub fn toggle_action(&self) -> Box<dyn Action> {
@@ -1260,7 +1652,7 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
@@ -1323,6 +1715,18 @@ impl Render for Dock {
                 }
             };
 
+            let group = self.active_group_indices(cx);
+            let panel_content = if group.len() > 1 {
+                self.render_stacked_panels(&group, cx)
+            } else {
+                entry
+                    .panel
+                    .to_any()
+                    .cached(StyleRefinement::default().v_flex().size_full())
+                    .into_any_element()
+            };
+            let tab_bar = self.render_tab_bar(window, cx);
+
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
@@ -1343,18 +1747,15 @@ impl Render for Dock {
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),
                 })
+                .children(tab_bar)
                 .child(
                     div()
                         .map(|this| match self.position().axis() {
                             Axis::Horizontal => this.w_full().h_full(),
-                            Axis::Vertical => this.h_full().w_full(),
+                            // Leaves room for the tab bar above the panel.
+                            Axis::Vertical => this.flex_1().min_h_0().w_full(),
                         })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
+                        .child(panel_content),
                 )
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
@@ -1382,8 +1783,12 @@ impl PanelButtons {
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
-        let active_index = dock.active_panel_index;
         let is_open = dock.is_open;
+        let shown_indices = if is_open {
+            dock.active_group_indices(cx)
+        } else {
+            Vec::new()
+        };
         let dock_position = dock.position;
 
         let (menu_anchor, menu_attach) = match dock.position {
@@ -1413,7 +1818,7 @@ impl Render for PanelButtons {
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
-                let is_active_button = Some(i) == active_index && is_open;
+                let is_active_button = shown_indices.contains(&i);
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
 
@@ -1609,6 +2014,7 @@ pub mod test {
         pub activation_focus_handle: Option<FocusHandle>,
         pub default_size: Pixels,
         pub flexible: bool,
+        pub stacked: bool,
         pub activation_priority: u32,
         pub pane: Option<Entity<Pane>>,
     }
@@ -1627,6 +2033,7 @@ pub mod test {
                 activation_focus_handle: None,
                 default_size: px(300.),
                 flexible: false,
+                stacked: false,
                 activation_priority,
                 pane: None,
             }
@@ -1720,6 +2127,10 @@ pub mod test {
             _cx: &mut Context<Self>,
         ) {
             self.flexible = flexible;
+        }
+
+        fn is_stacked(&self) -> bool {
+            self.stacked
         }
 
         fn icon(&self, _window: &Window, _: &App) -> Option<ui::IconName> {

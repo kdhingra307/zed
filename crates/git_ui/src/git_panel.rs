@@ -10453,6 +10453,10 @@ impl Panel for GitPanel {
         GitPanelSettings::get_global(cx).starts_open
     }
 
+    fn is_stacked(&self) -> bool {
+        true
+    }
+
     fn activation_priority(&self) -> u32 {
         3
     }

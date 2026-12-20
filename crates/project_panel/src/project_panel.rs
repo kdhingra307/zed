@@ -8370,6 +8370,10 @@ impl Panel for ProjectPanel {
         }
     }
 
+    fn is_stacked(&self) -> bool {
+        true
+    }
+
     fn activation_priority(&self) -> u32 {
         1
     }

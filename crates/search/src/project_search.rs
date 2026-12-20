@@ -4,6 +4,9 @@ use crate::{
     SearchOption, SearchOptions, SearchSource, SelectNextMatch, SelectPreviousMatch,
     ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
     buffer_search::Deploy,
+    project_search_panel::{
+        activate_project_search, add_project_search, focused_search_pane, search_panel_pane,
+    },
     search_bar::{
         ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
         render_local_action_button, render_text_input, should_navigate_history,
@@ -166,8 +169,9 @@ pub fn init(cx: &mut App) {
         register_workspace_action_for_present_search(
             workspace,
             |workspace, action: &ToggleAllSearchResults, window, cx| {
-                if let Some(search_view) = workspace
-                    .active_item(cx)
+                if let Some(search_view) = focused_search_pane(workspace, window, cx)
+                    .read(cx)
+                    .active_item()
                     .and_then(|item| item.downcast::<ProjectSearchView>())
                 {
                     search_view.update(cx, |search_view, cx| {
@@ -180,8 +184,7 @@ pub fn init(cx: &mut App) {
         register_workspace_action_for_present_search(
             workspace,
             |workspace, _: &menu::Cancel, window, cx| {
-                if let Some(project_search_bar) = workspace
-                    .active_pane()
+                if let Some(project_search_bar) = focused_search_pane(workspace, window, cx)
                     .read(cx)
                     .toolbar()
                     .read(cx)
@@ -390,6 +393,8 @@ pub struct ProjectSearchSettings {
 pub struct ProjectSearchBar {
     active_project_search: Option<Entity<ProjectSearchView>>,
     subscription: Option<Subscription>,
+    /// Stacks the inputs and buttons, for a search shown in a side dock.
+    narrow: bool,
 }
 
 impl ProjectSearch {
@@ -1735,7 +1740,7 @@ impl ProjectSearchView {
         let entity = cx
             .new(|cx| ProjectSearch::new(workspace.project().clone(), weak_workspace.clone(), cx));
         let search = cx.new(|cx| ProjectSearchView::new(weak_workspace, entity, window, cx, None));
-        workspace.add_item_to_active_pane(Box::new(search.clone()), None, true, window, cx);
+        add_project_search(workspace, search.clone(), window, cx);
         search.update(cx, |search, cx| {
             search
                 .included_files_editor
@@ -1753,11 +1758,17 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let existing = workspace
-            .active_pane()
-            .read(cx)
-            .items()
-            .find_map(|item| item.downcast::<ProjectSearchView>());
+        let existing = match search_panel_pane(workspace, cx) {
+            Some(pane) => pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<ProjectSearchView>()),
+            None => workspace
+                .active_pane()
+                .read(cx)
+                .items()
+                .find_map(|item| item.downcast::<ProjectSearchView>()),
+        };
 
         Self::existing_or_new_search(workspace, existing, action, window, cx);
     }
@@ -1768,8 +1779,9 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        if let Some(search_view) = workspace
-            .active_item(cx)
+        if let Some(search_view) = focused_search_pane(workspace, window, cx)
+            .read(cx)
+            .active_item()
             .and_then(|item| item.downcast::<ProjectSearchView>())
         {
             let new_query = search_view.update(cx, |search_view, cx| {
@@ -1798,15 +1810,9 @@ impl ProjectSearchView {
                     entity.search(new_query, SearchMode::Manual, false, cx);
                     entity
                 });
-                workspace.add_item_to_active_pane(
-                    Box::new(cx.new(|cx| {
-                        ProjectSearchView::new(weak_workspace, entity, window, cx, None)
-                    })),
-                    None,
-                    true,
-                    window,
-                    cx,
-                );
+                let search_view =
+                    cx.new(|cx| ProjectSearchView::new(weak_workspace, entity, window, cx, None));
+                add_project_search(workspace, search_view, window, cx);
             }
         }
     }
@@ -1828,7 +1834,10 @@ impl ProjectSearchView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let query_seed = workspace.active_item(cx).and_then(|item| {
+        let seed_item = focused_search_pane(workspace, window, cx)
+            .read(cx)
+            .active_item();
+        let query_seed = seed_item.and_then(|item| {
             if let Some(buffer_search_query) = buffer_search_query(workspace, item.as_ref(), cx) {
                 return Some(QuerySeed::Query(buffer_search_query));
             }
@@ -1847,7 +1856,7 @@ impl ProjectSearchView {
         });
 
         let search = if let Some(existing) = existing {
-            workspace.activate_item(&existing, true, true, window, cx);
+            activate_project_search(workspace, &existing, window, cx);
             existing
         } else {
             let settings = cx
@@ -1866,13 +1875,7 @@ impl ProjectSearchView {
                 ProjectSearchView::new(weak_workspace, project_search, window, cx, settings)
             });
 
-            workspace.add_item_to_active_pane(
-                Box::new(project_search_view.clone()),
-                None,
-                true,
-                window,
-                cx,
-            );
+            add_project_search(workspace, project_search_view.clone(), window, cx);
             project_search_view
         };
 
@@ -2652,6 +2655,10 @@ pub(crate) fn buffer_search_query(
 ) -> Option<String> {
     let buffer_search_bar = workspace
         .pane_for(item)
+        .or_else(|| {
+            search_panel_pane(workspace, cx)
+                .filter(|pane| pane.read(cx).index_for_item(item).is_some())
+        })
         .and_then(|pane| {
             pane.read(cx)
                 .toolbar()
@@ -2679,6 +2686,14 @@ impl ProjectSearchBar {
         Self {
             active_project_search: None,
             subscription: None,
+            narrow: false,
+        }
+    }
+
+    pub(crate) fn new_narrow() -> Self {
+        Self {
+            narrow: true,
+            ..Self::new()
         }
     }
 
@@ -3051,9 +3066,11 @@ impl Render for ProjectSearchBar {
 
         let container_width = window.viewport_size().width;
         let input_width = SearchInputWidth::calc_width(container_width);
+        let narrow = self.narrow;
 
         let input_base_styles = |panel: InputPanel| {
             input_base_styles(search.border_color_for(panel, cx), |div| match panel {
+                InputPanel::Query | InputPanel::Replacement if narrow => div.flex_1(),
                 InputPanel::Query | InputPanel::Replacement => div.w(input_width),
                 InputPanel::Include | InputPanel::Exclude => div.flex_grow_1(),
             })
@@ -3195,7 +3212,7 @@ impl Render for ProjectSearchBar {
 
         let mode_column = h_flex()
             .gap_1()
-            .min_w_64()
+            .when(!narrow, |this| this.min_w_64())
             .child(
                 IconButton::new("project-search-filter-button", IconName::Filter)
                     .shape(IconButtonShape::Square)
@@ -3259,13 +3276,27 @@ impl Render for ProjectSearchBar {
                 }
             }));
 
-        let search_line = h_flex()
-            .pl_0p5()
-            .w_full()
-            .gap_2()
-            .child(expand_button)
-            .child(query_column)
-            .child(mode_column);
+        let search_line = if narrow {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(h_flex().w_full().child(query_column))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(expand_button)
+                        .child(mode_column),
+                )
+        } else {
+            h_flex()
+                .pl_0p5()
+                .w_full()
+                .gap_2()
+                .child(expand_button)
+                .child(query_column)
+                .child(mode_column)
+        };
 
         let replace_line = search.replace_enabled.then(|| {
             let replace_column = input_base_styles(InputPanel::Replacement).child(
@@ -3278,7 +3309,7 @@ impl Render for ProjectSearchBar {
 
             let focus_handle = search.replacement_editor.read(cx).focus_handle(cx);
             let replace_actions = h_flex()
-                .min_w_64()
+                .when(!narrow, |this| this.min_w_64())
                 .gap_1()
                 .child(render_local_action_button(
                     "project-search-replace-button",
@@ -3304,7 +3335,7 @@ impl Render for ProjectSearchBar {
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(alignment_element())
+                .when(!narrow, |this| this.child(alignment_element()))
                 .child(replace_column)
                 .child(replace_actions)
         });
@@ -3328,7 +3359,7 @@ impl Render for ProjectSearchBar {
                 .child(render_text_input(&search.excluded_files_editor, None, cx));
             let mode_column = h_flex()
                 .gap_1()
-                .min_w_64()
+                .when(!narrow, |this| this.min_w_64())
                 .child(
                     IconButton::new("project-search-opened-only", IconName::FolderSearch)
                         .shape(IconButtonShape::Square)
@@ -3344,18 +3375,27 @@ impl Render for ProjectSearchBar {
                     focus_handle,
                 ));
 
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(alignment_element())
-                .child(
-                    h_flex()
-                        .w(input_width)
-                        .gap_2()
-                        .child(include)
-                        .child(exclude),
-                )
-                .child(mode_column)
+            if narrow {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(h_flex().w_full().child(include))
+                    .child(h_flex().w_full().child(exclude))
+                    .child(mode_column)
+            } else {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(alignment_element())
+                    .child(
+                        h_flex()
+                            .w(input_width)
+                            .gap_2()
+                            .child(include)
+                            .child(exclude),
+                    )
+                    .child(mode_column)
+            }
         });
 
         let mut key_context = KeyContext::default();
@@ -3468,7 +3508,7 @@ fn register_workspace_action<A: Action>(
             return;
         }
 
-        workspace.active_pane().update(cx, |pane, cx| {
+        focused_search_pane(workspace, window, cx).update(cx, |pane, cx| {
             pane.toolbar().update(cx, move |workspace, cx| {
                 if let Some(search_bar) = workspace.item_of_type::<ProjectSearchBar>() {
                     search_bar.update(cx, move |search_bar, cx| {
@@ -3495,8 +3535,7 @@ fn register_workspace_action_for_present_search<A: Action>(
             return;
         }
 
-        let should_notify = workspace
-            .active_pane()
+        let should_notify = focused_search_pane(workspace, window, cx)
             .read(cx)
             .toolbar()
             .read(cx)

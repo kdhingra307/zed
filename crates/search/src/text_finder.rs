@@ -25,7 +25,9 @@ use delegate::{Delegate, matches_to_multibuffer};
 use util::ResultExt as _;
 
 use crate::{
-    ProjectSearchView, SearchOptions, project_search::QuerySeed,
+    ProjectSearchView, SearchOptions,
+    project_search::QuerySeed,
+    project_search_panel::{add_project_search, search_panel_pane},
     text_finder::delegate::PopulateProjectSearch,
 };
 
@@ -197,13 +199,7 @@ impl TextFinder {
             this.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    workspace.add_item_to_active_pane(
-                        Box::new(project_search_view.clone()),
-                        None,
-                        true, // focus item
-                        window,
-                        cx,
-                    );
+                    add_project_search(workspace, project_search_view.clone(), window, cx);
                 })
                 .log_err();
 
@@ -492,7 +488,16 @@ fn remove_project_search_tab(
     window: &mut Window,
     cx: &mut Context<'_, Workspace>,
 ) {
-    if let Some(pane) = workspace.pane_for_item_id(project_search_item_id) {
+    let pane = workspace
+        .pane_for_item_id(project_search_item_id)
+        .or_else(|| {
+            search_panel_pane(workspace, cx).filter(|pane| {
+                pane.read(cx)
+                    .items()
+                    .any(|item| item.item_id() == project_search_item_id)
+            })
+        });
+    if let Some(pane) = pane {
         pane.update(cx, |pane, cx| {
             pane.remove_item(project_search_item_id, false, false, window, cx);
         });

@@ -1792,6 +1792,10 @@ impl Panel for TerminalPanel {
         Some("Terminal Panel")
     }
 
+    fn tab_label(&self, _window: &Window, _cx: &App) -> Option<SharedString> {
+        Some("Terminal".into())
+    }
+
     fn toggle_action(&self) -> Box<dyn gpui::Action> {
         Box::new(Toggle)
     }

@@ -2842,7 +2842,7 @@ impl Workspace {
     }
 
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
-        let panel = dock.active_panel()?;
+        let panel = dock.sizing_panel(cx)?;
         let size_state = dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -2926,7 +2926,9 @@ impl Workspace {
         };
 
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
-        let panel = opposite_dock.visible_panel()?;
+        let panel = opposite_dock
+            .sizing_panel(cx)
+            .filter(|_| opposite_dock.is_open())?;
         let mut size_state = opposite_dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -9204,7 +9206,7 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
+        if let Some(panel) = dock.sizing_panel(cx).filter(|_| dock.is_open()) {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
@@ -18377,7 +18379,7 @@ mod tests {
             assert_eq!(
                 right_dock
                     .read(cx)
-                    .active_panel_size()
+                    .active_panel_size(cx)
                     .unwrap()
                     .size
                     .unwrap(),
@@ -18614,6 +18616,138 @@ mod tests {
                 !panel_a.read(cx).activation_history.contains(&true),
                 "activating Panel B should not transiently activate Panel A"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_stacked_panels(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let (top_panel, bottom_panel, other_panel) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let top_panel = cx.new(|cx| TestPanel {
+                    stacked: true,
+                    default_size: px(200.),
+                    ..TestPanel::new(DockPosition::Left, 10, cx)
+                });
+                let bottom_panel = cx.new(|cx| TestPanel {
+                    stacked: true,
+                    default_size: px(400.),
+                    ..TestPanel::new(DockPosition::Left, 20, cx)
+                });
+                let other_panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 30, cx));
+                workspace.add_panel(top_panel.clone(), window, cx);
+                workspace.add_panel(bottom_panel.clone(), window, cx);
+                workspace.add_panel(other_panel.clone(), window, cx);
+                (top_panel, bottom_panel, other_panel)
+            });
+
+        // Activating either stacked panel shows both, and the dock takes the top one's size.
+        bottom_panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let left_dock = workspace.left_dock().read(cx);
+            assert!(left_dock.is_panel_shown(top_panel.panel_id(), cx));
+            assert!(left_dock.is_panel_shown(bottom_panel.panel_id(), cx));
+            assert!(!left_dock.is_panel_shown(other_panel.panel_id(), cx));
+            assert!(top_panel.read(cx).active);
+            assert!(bottom_panel.read(cx).active);
+            assert!(!other_panel.read(cx).active);
+            assert_eq!(workspace.dock_size(left_dock, window, cx), Some(px(200.)));
+        });
+
+        top_panel.update(cx, |panel, _| panel.activation_history.clear());
+        bottom_panel.update(cx, |panel, _| panel.activation_history.clear());
+
+        // Moving to the other stacked panel keeps both shown, without resizing the dock.
+        top_panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let left_dock = workspace.left_dock().read(cx);
+            assert_eq!(
+                left_dock.active_panel().map(|panel| panel.panel_id()),
+                Some(top_panel.panel_id())
+            );
+            assert!(left_dock.is_panel_shown(bottom_panel.panel_id(), cx));
+            assert!(top_panel.read(cx).activation_history.is_empty());
+            assert!(bottom_panel.read(cx).activation_history.is_empty());
+            assert_eq!(workspace.dock_size(left_dock, window, cx), Some(px(200.)));
+        });
+
+        // Resizing the dock while the lower panel is active resizes the stack as a whole.
+        // The default `resize_all_panels_in_dock` would resize every left panel and hide that.
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.resize_all_panels_in_dock = Some(Vec::new());
+            });
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.left_dock().update(cx, |dock, cx| {
+                dock.activate_panel(1, window, cx);
+            });
+            workspace.resize_left_dock(px(300.), window, cx);
+            let left_dock = workspace.left_dock().read(cx);
+            assert_eq!(
+                left_dock.stored_panel_size(&top_panel, window, cx),
+                Some(px(300.))
+            );
+            assert_eq!(
+                left_dock.stored_panel_size(&bottom_panel, window, cx),
+                Some(px(400.))
+            );
+            assert_eq!(workspace.dock_size(left_dock, window, cx), Some(px(300.)));
+        });
+
+        // A panel that isn't stacked replaces the whole stack.
+        other_panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        workspace.update(cx, |workspace, cx| {
+            let left_dock = workspace.left_dock().read(cx);
+            assert!(!left_dock.is_panel_shown(top_panel.panel_id(), cx));
+            assert!(!left_dock.is_panel_shown(bottom_panel.panel_id(), cx));
+            assert!(left_dock.is_panel_shown(other_panel.panel_id(), cx));
+            assert!(!top_panel.read(cx).active);
+            assert!(!bottom_panel.read(cx).active);
+            assert!(other_panel.read(cx).active);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_bottom_dock_panels_share_height(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let (first_panel, second_panel) = workspace.update_in(cx, |workspace, window, cx| {
+            let first_panel = cx.new(|cx| TestPanel {
+                default_size: px(200.),
+                ..TestPanel::new(DockPosition::Bottom, 10, cx)
+            });
+            let second_panel = cx.new(|cx| TestPanel {
+                default_size: px(400.),
+                ..TestPanel::new(DockPosition::Bottom, 20, cx)
+            });
+            workspace.add_panel(first_panel.clone(), window, cx);
+            workspace.add_panel(second_panel.clone(), window, cx);
+            (first_panel, second_panel)
+        });
+
+        second_panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let bottom_dock = workspace.bottom_dock().read(cx);
+            assert_eq!(workspace.dock_size(bottom_dock, window, cx), Some(px(200.)));
+            workspace.resize_bottom_dock(px(250.), window, cx);
+        });
+
+        first_panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let bottom_dock = workspace.bottom_dock().read(cx);
+            assert_eq!(workspace.dock_size(bottom_dock, window, cx), Some(px(250.)));
         });
     }
 

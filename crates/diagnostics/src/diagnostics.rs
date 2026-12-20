@@ -1,3 +1,4 @@
+pub mod diagnostics_panel;
 pub mod items;
 mod toolbar_controls;
 
@@ -11,6 +12,7 @@ use anyhow::Result;
 use buffer_diagnostics::BufferDiagnosticsEditor;
 use collections::{BTreeSet, HashMap, HashSet};
 use diagnostic_renderer::DiagnosticBlock;
+use diagnostics_panel::DiagnosticsPanel;
 use editor::{
     Anchor, Editor, EditorEvent, ExcerptRange, MultiBuffer, PathKey,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
@@ -70,6 +72,7 @@ pub fn init(cx: &mut App) {
     editor::set_diagnostic_renderer(diagnostic_renderer::DiagnosticRenderer {}, cx);
     cx.observe_new(ProjectDiagnosticsEditor::register).detach();
     cx.observe_new(BufferDiagnosticsEditor::register).detach();
+    cx.observe_new(DiagnosticsPanel::register).detach();
 }
 
 pub(crate) struct ProjectDiagnosticsEditor {
@@ -389,6 +392,11 @@ impl ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if workspace.panel::<DiagnosticsPanel>(cx).is_some() {
+            DiagnosticsPanel::deploy(workspace, window, cx);
+            return;
+        }
+
         if let Some(existing) = workspace.item_of_type::<ProjectDiagnosticsEditor>(cx) {
             let is_active = workspace
                 .active_item(cx)
