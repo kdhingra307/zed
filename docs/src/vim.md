@@ -237,7 +237,7 @@ With this configuration, you can use commands like:
 
 ## Command palette
 
-Vim mode allows you to open Zed's command palette with `:`. You can then type to access any usual Zed command. Additionally, vim mode adds aliases for popular Vim commands to ensure your muscle memory transfers to Zed. For example, you can write `:w` or `:write` to save the file.
+Vim mode opens a command palette for Vim's commands with `:`. It lists the Vim commands below, which ensure your muscle memory transfers to Zed, along with Vim mode's own actions. For example, you can write `:w` or `:write` to save the file. Zed's other commands are in the regular command palette ({#kb command_palette::Toggle}), which leaves Vim's commands out. Aliases from `command_aliases` work in both.
 
 Below, you'll find tables listing the commands you can use in the command palette. We put optional characters in square brackets to indicate that you can omit them.
 

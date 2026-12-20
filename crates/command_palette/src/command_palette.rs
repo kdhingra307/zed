@@ -31,7 +31,10 @@ use ui::{
 };
 use util::ResultExt;
 use workspace::{ModalView, Workspace, WorkspaceSettings};
-use zed_actions::{OpenZedUrl, command_palette::Toggle};
+use zed_actions::{
+    OpenZedUrl,
+    command_palette::{Toggle, ToggleCommandLine},
+};
 
 actions!(command_palette, [RemoveSelected]);
 
@@ -83,11 +86,45 @@ impl CommandPalette {
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
             Self::toggle(workspace, "", window, cx)
         });
+        workspace.register_action(|workspace, _: &ToggleCommandLine, window, cx| {
+            Self::toggle_command_line(workspace, "", window, cx)
+        });
     }
 
+    /// Toggles the palette with every command except those of the command line.
     pub fn toggle(
         workspace: &mut Workspace,
         query: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let scope = PaletteScope::Native {
+            command_line_namespace: GlobalCommandPaletteInterceptor::namespace(cx),
+        };
+        Self::toggle_with_scope(workspace, query, scope, window, cx);
+    }
+
+    /// Toggles the palette with only the commands of the command line, such as Vim's `:`
+    /// commands. Without a command line, this is the same as [`Self::toggle`].
+    pub fn toggle_command_line(
+        workspace: &mut Workspace,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let scope = match GlobalCommandPaletteInterceptor::namespace(cx) {
+            Some(namespace) => PaletteScope::CommandLine { namespace },
+            None => PaletteScope::Native {
+                command_line_namespace: None,
+            },
+        };
+        Self::toggle_with_scope(workspace, query, scope, window, cx);
+    }
+
+    fn toggle_with_scope(
+        workspace: &mut Workspace,
+        query: &str,
+        scope: PaletteScope,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -106,13 +143,14 @@ impl CommandPalette {
 
         let entity = cx.weak_entity();
         workspace.toggle_modal(window, cx, move |window, cx| {
-            CommandPalette::new(previous_focus_handle, query, entity, window, cx)
+            CommandPalette::new(previous_focus_handle, query, scope, entity, window, cx)
         });
     }
 
     fn new(
         previous_focus_handle: FocusHandle,
         query: &str,
+        scope: PaletteScope,
         entity: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -139,6 +177,7 @@ impl CommandPalette {
             cx.entity().downgrade(),
             entity,
             commands,
+            scope,
             previous_focus_handle,
         );
 
@@ -207,6 +246,31 @@ pub struct CommandPaletteDelegate {
         postage::dispatch::Receiver<(Vec<Command>, Vec<StringMatch>, CommandInterceptResult)>,
     )>,
     query_history: QueryHistory,
+    scope: PaletteScope,
+}
+
+/// Which commands the palette lists.
+#[derive(Clone, Copy)]
+enum PaletteScope {
+    /// Every command, except the actions of the command line's namespace.
+    Native {
+        command_line_namespace: Option<&'static str>,
+    },
+    /// Only the command line's commands: the actions in its namespace, and what its
+    /// interceptor makes of the query.
+    CommandLine { namespace: &'static str },
+}
+
+impl PaletteScope {
+    fn includes(self, action: &dyn Action) -> bool {
+        let action_namespace = action.name().split("::").next();
+        match self {
+            Self::Native {
+                command_line_namespace,
+            } => command_line_namespace.is_none_or(|namespace| action_namespace != Some(namespace)),
+            Self::CommandLine { namespace } => action_namespace == Some(namespace),
+        }
+    }
 }
 
 struct Command {
@@ -321,9 +385,11 @@ impl CommandPaletteDelegate {
         command_palette: WeakEntity<CommandPalette>,
         workspace: WeakEntity<Workspace>,
         commands: Vec<Command>,
+        scope: PaletteScope,
         previous_focus_handle: FocusHandle,
     ) -> Self {
         Self {
+            scope,
             command_palette,
             workspace,
             all_commands: commands.clone(),
@@ -584,21 +650,40 @@ impl PickerDelegate for CommandPaletteDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> gpui::Task<()> {
         let settings = WorkspaceSettings::get_global(cx);
-        if let Some(alias) = settings.command_aliases.get(&query) {
-            query = alias.as_ref().to_owned();
+        let alias = settings
+            .command_aliases
+            .get(&query)
+            .map(|alias| alias.as_ref().to_owned());
+        if let Some(alias) = &alias {
+            query = alias.clone();
         }
 
         let workspace = self.workspace.clone();
 
-        let intercept_task = GlobalCommandPaletteInterceptor::intercept(&query, workspace, cx);
+        let intercept_task = match self.scope {
+            PaletteScope::CommandLine { .. } => {
+                GlobalCommandPaletteInterceptor::intercept(&query, workspace, cx)
+            }
+            PaletteScope::Native { .. } => None,
+        };
 
         let (mut tx, mut rx) = postage::dispatch::channel(1);
 
         let query_str = query.as_str();
         let is_zed_link = parse_zed_link(query_str, cx).is_some();
 
+        let scope = self.scope;
         let task = cx.background_spawn({
-            let mut commands = self.all_commands.clone();
+            // An alias that names an action reaches it from either palette.
+            let mut commands = self
+                .all_commands
+                .iter()
+                .filter(|command| {
+                    scope.includes(&*command.action)
+                        || alias.as_deref() == Some(command.action.name())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             let command_usage = self.command_usage(cx);
             let executor = cx.background_executor().clone();
             let query = normalize_action_query(query_str);
@@ -946,7 +1031,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use language::Point;
     use project::Project;
-    use settings::KeymapFile;
+    use settings::{KeymapFile, SettingsStore};
     use workspace::{AppState, MultiWorkspace, Workspace};
 
     #[test]
@@ -1525,6 +1610,109 @@ mod tests {
                 Point::new(2, 0)
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_command_line_scope(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.simulate_keystrokes("cmd-n");
+        // The go-to-line actions stand in for the command line's own actions.
+        cx.update(|_, cx| {
+            GlobalCommandPaletteInterceptor::set(cx, "go_to_line", |query, _, _| {
+                let results = if query == "w" {
+                    vec![CommandInterceptItem {
+                        action: menu::Cancel.boxed_clone(),
+                        string: ":write".to_string(),
+                        positions: Vec::new(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Task::ready(CommandInterceptResult {
+                    results,
+                    exclusive: false,
+                })
+            });
+        });
+
+        let match_names = |cx: &mut VisualTestContext| -> Vec<String> {
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<CommandPalette>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .read(cx)
+                    .delegate
+                    .matches
+                    .iter()
+                    .map(|matching_command| matching_command.string.to_string())
+                    .collect()
+            })
+        };
+        let hide_palette = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.hide_modal(window, cx);
+            });
+        };
+
+        cx.dispatch_action(Toggle);
+        cx.simulate_input("w");
+        let native_matches = match_names(cx);
+        assert!(!native_matches.is_empty());
+        assert!(!native_matches.iter().any(|name| name == ":write"));
+        hide_palette(cx);
+
+        cx.dispatch_action(Toggle);
+        cx.simulate_input("go to line");
+        assert!(
+            !match_names(cx)
+                .iter()
+                .any(|name| name.starts_with("go to line:"))
+        );
+        hide_palette(cx);
+
+        cx.dispatch_action(ToggleCommandLine);
+        let command_line_matches = match_names(cx);
+        assert!(!command_line_matches.is_empty());
+        assert!(
+            command_line_matches
+                .iter()
+                .all(|name| name.starts_with("go to line:"))
+        );
+        cx.simulate_input("w");
+        assert_eq!(match_names(cx), vec![":write".to_string()]);
+        hide_palette(cx);
+
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.command_aliases = [
+                    (
+                        "gl".to_string(),
+                        settings::CommandAliasTarget::new("go_to_line::Toggle"),
+                    ),
+                    ("W".to_string(), settings::CommandAliasTarget::new("w")),
+                ]
+                .into_iter()
+                .collect();
+            });
+        });
+        cx.dispatch_action(Toggle);
+        cx.simulate_input("gl");
+        assert_eq!(
+            match_names(cx).first().map(String::as_str),
+            Some("go to line: toggle")
+        );
+        hide_palette(cx);
+
+        cx.dispatch_action(ToggleCommandLine);
+        cx.simulate_input("W");
+        assert_eq!(match_names(cx), vec![":write".to_string()]);
     }
 
     #[gpui::test]

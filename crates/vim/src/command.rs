@@ -324,7 +324,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
             return;
         };
         workspace.update(cx, |workspace, cx| {
-            command_palette::CommandPalette::toggle(workspace, "'<,'>", window, cx);
+            command_palette::CommandPalette::toggle_command_line(workspace, "'<,'>", window, cx);
         })
     });
 
@@ -333,7 +333,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
             return;
         };
         workspace.update(cx, |workspace, cx| {
-            command_palette::CommandPalette::toggle(workspace, "'<,'>!", window, cx);
+            command_palette::CommandPalette::toggle_command_line(workspace, "'<,'>!", window, cx);
         })
     });
 
@@ -857,7 +857,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
             ".".to_string()
         };
         workspace.update(cx, |workspace, cx| {
-            command_palette::CommandPalette::toggle(workspace, &n, window, cx);
+            command_palette::CommandPalette::toggle_command_line(workspace, &n, window, cx);
         })
     });
 
@@ -2374,7 +2374,9 @@ impl Vim {
         });
         if let Some(command) = command {
             workspace.update(cx, |workspace, cx| {
-                command_palette::CommandPalette::toggle(workspace, &command, window, cx);
+                command_palette::CommandPalette::toggle_command_line(
+                    workspace, &command, window, cx,
+                );
             });
         }
     }
@@ -2413,7 +2415,9 @@ impl Vim {
         });
         if let Some(command) = command {
             workspace.update(cx, |workspace, cx| {
-                command_palette::CommandPalette::toggle(workspace, &command, window, cx);
+                command_palette::CommandPalette::toggle_command_line(
+                    workspace, &command, window, cx,
+                );
             });
         }
     }

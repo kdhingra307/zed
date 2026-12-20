@@ -113,24 +113,36 @@ pub struct CommandInterceptResult {
     pub exclusive: bool,
 }
 
-/// An interceptor for the command palette.
+/// An interceptor for the command palette, which provides the commands of a command line.
 #[derive(Clone)]
-pub struct GlobalCommandPaletteInterceptor(
-    Rc<dyn Fn(&str, WeakEntity<Workspace>, &mut App) -> Task<CommandInterceptResult>>,
-);
+pub struct GlobalCommandPaletteInterceptor {
+    namespace: &'static str,
+    handler: Rc<dyn Fn(&str, WeakEntity<Workspace>, &mut App) -> Task<CommandInterceptResult>>,
+}
 
 impl Global for GlobalCommandPaletteInterceptor {}
 
 impl GlobalCommandPaletteInterceptor {
-    /// Sets the global interceptor.
+    /// Sets the global interceptor. The actions in `namespace` belong to its command line: they
+    /// are listed alongside its results and left out of the regular command palette.
     ///
     /// This will override the previous interceptor, if it exists.
     pub fn set(
         cx: &mut App,
+        namespace: &'static str,
         interceptor: impl Fn(&str, WeakEntity<Workspace>, &mut App) -> Task<CommandInterceptResult>
         + 'static,
     ) {
-        cx.set_global(Self(Rc::new(interceptor)));
+        cx.set_global(Self {
+            namespace,
+            handler: Rc::new(interceptor),
+        });
+    }
+
+    /// Returns the namespace of the command line's actions, if an interceptor is set.
+    pub fn namespace(cx: &App) -> Option<&'static str> {
+        cx.try_global::<Self>()
+            .map(|interceptor| interceptor.namespace)
     }
 
     /// Clears the global interceptor.
@@ -147,7 +159,7 @@ impl GlobalCommandPaletteInterceptor {
         cx: &mut App,
     ) -> Option<Task<CommandInterceptResult>> {
         let interceptor = cx.try_global::<Self>()?;
-        let handler = interceptor.0.clone();
+        let handler = interceptor.handler.clone();
         Some(handler(query, workspace, cx))
     }
 }

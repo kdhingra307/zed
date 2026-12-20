@@ -788,7 +788,7 @@ impl VimGlobals {
                 CommandPaletteFilter::update_global(cx, |filter, _| {
                     filter.show_namespace(Vim::NAMESPACE);
                 });
-                GlobalCommandPaletteInterceptor::set(cx, command_interceptor);
+                GlobalCommandPaletteInterceptor::set(cx, Vim::NAMESPACE, command_interceptor);
                 for window in cx.windows() {
                     if let Some(multi_workspace) = window.downcast::<MultiWorkspace>() {
                         multi_workspace

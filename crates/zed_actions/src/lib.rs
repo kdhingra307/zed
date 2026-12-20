@@ -398,6 +398,9 @@ pub mod command_palette {
         [
             /// Toggles the command palette.
             Toggle,
+            /// Toggles the command palette for the commands of a modal editing mode's command
+            /// line, such as Vim's `:` commands.
+            ToggleCommandLine,
         ]
     );
 }
