@@ -34,12 +34,38 @@ jobs:
           df -h .
       - name: Install the Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # script/bundle-mac adds Zed's license agreement to the DMG with dmg-license, whose
+      # `hdiutil udifrez` can report the new DMG as busy on this runner. This wrapper comes
+      # first on PATH: it retries the real tool and, if that keeps failing, leaves the
+      # agreement out rather than failing the whole build.
+      - name: Wrap dmg-license with retries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/dmg-license" <<'EOF'
+          #!/usr/bin/env bash
+          real_dmg_license="$(npm prefix -g)/bin/dmg-license"
+          for attempt in 1 2 3 4 5; do
+            if "$real_dmg_license" "$@"; then
+              exit 0
+            fi
+            echo "dmg-license failed (attempt $attempt of 5)"
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+          echo "::warning::Could not add the license agreement to the DMG; it is left out."
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/dmg-license"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Bundle
         run: ./script/bundle-mac aarch64-apple-darwin
       - name: Print free disk
         if: always()
         run: df -h .
+      # The DMG is complete before the bundle script's last steps, so keep it even if one of
+      # those fails rather than lose a two-hour build.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ !cancelled() }}
         with:
           name: Zed-Dev-aarch64.dmg
           path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
