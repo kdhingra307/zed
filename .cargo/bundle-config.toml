@@ -1,5 +1,7 @@
 [profile.release]
-opt-level = "z"
+# Upstream optimizes most of Zed's own crates for size ("z"); this fork optimizes every crate for
+# speed, trading a larger app for runtime performance.
+opt-level = 3
 
 [profile.release.package]
 "*" = { opt-level = 3 }
